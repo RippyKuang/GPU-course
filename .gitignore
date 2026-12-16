@@ -1,0 +1,22 @@
+# Build artifacts
+**/build/
+*.o
+*.a
+*.so
+*.cubin
+*.fatbin
+*.ptx
+*.sass
+
+# Profiler outputs
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+*.qdrep
+
+# Python / Editor / External reference repos
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+third_party/
