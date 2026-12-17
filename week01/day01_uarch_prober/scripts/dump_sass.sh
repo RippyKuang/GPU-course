@@ -12,16 +12,9 @@ if [[ ! -x "${BIN}" ]]; then
   exit 1
 fi
 
-echo "=== Dumping SASS for pchase_latency_kernel (arch=${ARCH}) ==="
-echo "Checkpoints to audit:"
-echo "  1. Inner loop has genuine dependent LDG.E (no dead-code elimination)"
-echo "  2. No unwanted loop unrolling hiding loop structure (#pragma unroll 1)"
-echo "  3. Two CS2R SR_CLOCKLO instructions bracket ONLY the measurement loop"
-echo "  4. A consumer of 'idx' waits on the LDG scoreboard BEFORE the second CS2R"
-echo "========================================================================="
-
+echo "=== Dumping SASS for pchase_* kernels (arch=${ARCH}) ==="
 cuobjdump --dump-sass -arch "${ARCH}" "${BIN}" | awk '
-  /Function : .*pchase_latency_kernel/ { printing=1 }
+  /Function : .*pchase_(single|dual)_chain_kernel/ { printing=1; print ""; print "-------------------------------------------------------------------------" }
   printing { print }
-  printing && /^[[:space:]]*\.{5,}/ { exit }
+  printing && /^[[:space:]]*\.{5,}/ { printing=0 }
 '

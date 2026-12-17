@@ -8,76 +8,83 @@
 #include <vector>
 
 // ============================================================================
-// Day 01 Core Mission: uarch_prober.cu
-// Single-Thread Pointer-Chasing Latency Prober with clock64()
-//
-// Goal:
-//   Measure exact GPU memory-hierarchy latency (in SM clock cycles) for:
-//     * L1 Data Cache Hit  (~28-35 cycles)
-//     * L2 Cache Hit       (~180-230 cycles)
-//     * L2 Miss -> GDDR6/6X DRAM & TLB Miss (>400-600+ cycles)
-//
-// Why <<<1, 1>>> + Pointer Chasing?
-//   GPUs hide latency via massive warp-level parallelism (TLP) and memory-level
-//   parallelism (MLP). Launching a single thread with a strict data-dependency
-//   chain (`idx = chase_buf[idx]`) forces MLP = 1 and TLP = 1 so every load must
-//   physically return before the next load address is known.
+// Day 01 Core Mission (Completed + Dual-Chain MLP Variant Archived):
+//   1. pchase_single_chain_kernel: 单线程单链指针追逐 (TLP=1, MLP=1)，精确测量
+//      L1 / L2 / GDDR6(X) DRAM 与大步长 TLB Miss 的真实物理延迟（Cycles）。
+//   2. pchase_dual_chain_kernel  : 单线程双链并发追逐 (TLP=1, MLP=2)，验证单个线程
+//      在无数据依赖时重叠发射两条 LDG 指令，将单次读取有效等待周期砍半。
 // ============================================================================
 
 namespace {
 
-__global__ void pchase_latency_kernel(const uint32_t* __restrict__ chase_buf,
-                                      int warmup_iters,
-                                      int measure_iters,
-                                      uint32_t* __restrict__ out_sink,
-                                      uint64_t* __restrict__ out_total_cycles) {
+__global__ void pchase_single_chain_kernel(const uint32_t* __restrict__ chase_buf,
+                                           int warmup_iters,
+                                           int measure_iters,
+                                           uint32_t* __restrict__ out_sink,
+                                           uint64_t* __restrict__ out_total_cycles) {
   if (blockIdx.x != 0 || threadIdx.x != 0) return;
 
-  // --------------------------------------------------------------------------
-  // TODO(Day01-Ex2): Implement the single-thread pointer-chasing latency probe
-  //
-  // Step-by-step microarchitecture checklist (about 15 lines total):
-  //   1. Initialize `uint32_t idx = 0;`
-  //
-  //   2. Warmup loop (populates L1/L2 cache lines for working sets that fit):
-  //        #pragma unroll 1
-  //        for (int i = 0; i < warmup_iters; ++i) {
-  //          idx = chase_buf[idx];
-  //        }
-  //
-  //   3. Barrier against compiler reordering before reading start timestamp:
-  //      Force `idx` to settle before `clock64()` is issued (prevents nvcc from
-  //      hoisting `CS2R SR_CLOCKLO` above the warmup loop):
-  //        asm volatile("" : "+r"(idx) :: "memory");
-  //        uint64_t start = clock64();
-  //
-  //   4. Measured strict-dependency pointer-chasing loop:
-  //        #pragma unroll 1
-  //        for (int i = 0; i < measure_iters; ++i) {
-  //          idx = chase_buf[idx];
-  //        }
-  //
-  //   5. CRITICAL SCOREBOARD TRAP before reading `stop = clock64()`:
-  //      On NVIDIA GPUs, `LDG` sets a scoreboard dependency barrier, but `CS2R`
-  //      (`clock64()`) does NOT wait for an in-flight `LDG` unless an instruction
-  //      CONSUMES `idx` before `clock64()` executes!
-  //      Ensure the final `idx` has actually arrived from L1/L2/DRAM before
-  //      sampling `stop`, e.g.:
-  //        *out_sink = idx;  // or a real arithmetic consumption of `idx`
-  //        asm volatile("" : "+r"(idx) :: "memory");
-  //        uint64_t stop = clock64();
-  //      (Verify with `./scripts/dump_sass.sh` that the store/consumer waits on
-  //      the LDG scoreboard barrier before the second `CS2R`!)
-  //
-  //   6. Anti-DCE writeback:
-  //        *out_sink = idx;
-  //        *out_total_cycles = stop - start;
-  // --------------------------------------------------------------------------
-  (void)chase_buf;
-  (void)warmup_iters;
-  (void)measure_iters;
-  *out_sink = 0;
-  *out_total_cycles = 0;
+  uint32_t idx = 0;
+
+#pragma unroll 1
+  for (int i = 0; i < warmup_iters; ++i) {
+    idx = chase_buf[idx];
+  }
+
+  // 0 开销编译器封条：禁止把起始秒表挪到预热循环之前
+  asm volatile("" : "+r"(idx) :: "memory");
+  uint64_t start = clock64();
+
+#pragma unroll 1
+  for (int i = 0; i < measure_iters; ++i) {
+    idx = chase_buf[idx];
+  }
+
+  // 先把最终 idx 写回全局内存（防 -O3 删循环 + 逼硬件记分牌等待最后一次 LDG 返回），再按结束秒表
+  *out_sink = idx;
+  asm volatile("" : "+r"(idx) :: "memory");
+  uint64_t stop = clock64();
+
+  *out_total_cycles = stop - start;
+}
+
+__global__ void pchase_dual_chain_kernel(const uint32_t* __restrict__ chase_buf,
+                                         int warmup_iters,
+                                         int lead_steps,
+                                         int measure_iters,
+                                         uint32_t* __restrict__ out_sink,
+                                         uint64_t* __restrict__ out_total_cycles) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+
+  uint32_t idx = 0;
+
+#pragma unroll 1
+  for (int i = 0; i < warmup_iters; ++i) {
+    idx = chase_buf[idx];
+  }
+
+  // 左手 idx0 与右手 idx1 在单环上拉开 lead_steps（半圈），确保两条链访问完全不重叠的缓存行
+  uint32_t idx0 = idx;
+  uint32_t idx1 = idx;
+#pragma unroll 1
+  for (int i = 0; i < lead_steps; ++i) {
+    idx1 = chase_buf[idx1];
+  }
+
+  asm volatile("" : "+r"(idx0), "+r"(idx1) :: "memory");
+  uint64_t start = clock64();
+
+#pragma unroll 1
+  for (int i = 0; i < measure_iters; ++i) {
+    idx0 = chase_buf[idx0];
+    idx1 = chase_buf[idx1];
+  }
+
+  *out_sink = idx0 + idx1;
+  asm volatile("" : "+r"(idx0), "+r"(idx1) :: "memory");
+  uint64_t stop = clock64();
+
+  *out_total_cycles = stop - start;
 }
 
 std::string format_bytes(size_t bytes) {
@@ -92,9 +99,7 @@ std::string format_bytes(size_t bytes) {
   return std::string(buf);
 }
 
-// Sattolo's algorithm constructs a single random Hamiltonian cycle over `num_slots`
-// cache-line slots spaced by `stride_bytes`, defeating hardware L2 stream prefetchers
-// while guaranteeing every slot in the working set is visited once per cycle.
+// Sattolo 单环随机洗牌：在 num_slots 个 128B 缓存行槽位上生成唯一随机哈密顿环，防止硬件顺序预取
 std::vector<uint32_t> build_sattolo_ring(size_t working_set_bytes, size_t stride_bytes) {
   const size_t array_elems = working_set_bytes / sizeof(uint32_t);
   const size_t stride_elems = stride_bytes / sizeof(uint32_t);
@@ -118,8 +123,7 @@ std::vector<uint32_t> build_sattolo_ring(size_t working_set_bytes, size_t stride
   return ring;
 }
 
-// Regular stride ring over a fixed large working set: exposes cache-line sector
-// reuse (32B / 128B) and L1/L2 TLB page-walk penalties (4 KiB -> 2 MiB strides).
+// 固定步长顺序环：用于暴露 32B Sector 命中、128B Cache Line 与大跨度页表 TLB 行为
 std::vector<uint32_t> build_stride_ring(size_t working_set_bytes, size_t stride_bytes) {
   const size_t array_elems = working_set_bytes / sizeof(uint32_t);
   const size_t stride_elems = stride_bytes / sizeof(uint32_t);
@@ -130,21 +134,20 @@ std::vector<uint32_t> build_stride_ring(size_t working_set_bytes, size_t stride_
   return ring;
 }
 
-double run_single_probe(const std::vector<uint32_t>& h_ring,
-                        int warmup_iters,
-                        int measure_iters,
-                        L2CacheFlusher& flusher,
-                        uint32_t* d_sink,
-                        uint64_t* d_cycles) {
+double run_single_chain_probe(const std::vector<uint32_t>& h_ring,
+                              int warmup_iters,
+                              int measure_iters,
+                              L2CacheFlusher& flusher,
+                              uint32_t* d_sink,
+                              uint64_t* d_cycles) {
   const size_t bytes = h_ring.size() * sizeof(uint32_t);
   uint32_t* d_buf = nullptr;
   CUDA_CHECK(cudaMalloc(&d_buf, bytes));
   CUDA_CHECK(cudaMemcpy(d_buf, h_ring.data(), bytes, cudaMemcpyHostToDevice));
 
-  // Scrub L2 before running so each working-set size starts from a clean state
   flusher.flush();
 
-  pchase_latency_kernel<<<1, 1>>>(d_buf, warmup_iters, measure_iters, d_sink, d_cycles);
+  pchase_single_chain_kernel<<<1, 1>>>(d_buf, warmup_iters, measure_iters, d_sink, d_cycles);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -152,7 +155,31 @@ double run_single_probe(const std::vector<uint32_t>& h_ring,
   CUDA_CHECK(cudaMemcpy(&total_cycles, d_cycles, sizeof(uint64_t), cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaFree(d_buf));
 
-  if (total_cycles == 0) return 0.0;
+  return static_cast<double>(total_cycles) / static_cast<double>(measure_iters);
+}
+
+double run_dual_chain_probe(const std::vector<uint32_t>& h_ring,
+                            int warmup_iters,
+                            int lead_steps,
+                            int measure_iters,
+                            L2CacheFlusher& flusher,
+                            uint32_t* d_sink,
+                            uint64_t* d_cycles) {
+  const size_t bytes = h_ring.size() * sizeof(uint32_t);
+  uint32_t* d_buf = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_buf, bytes));
+  CUDA_CHECK(cudaMemcpy(d_buf, h_ring.data(), bytes, cudaMemcpyHostToDevice));
+
+  flusher.flush();
+
+  pchase_dual_chain_kernel<<<1, 1>>>(d_buf, warmup_iters, lead_steps, measure_iters, d_sink, d_cycles);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  uint64_t total_cycles = 0;
+  CUDA_CHECK(cudaMemcpy(&total_cycles, d_cycles, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaFree(d_buf));
+
   return static_cast<double>(total_cycles) / static_cast<double>(measure_iters);
 }
 
@@ -183,25 +210,10 @@ int main() {
   std::printf("L2 Flusher    : %.1f MiB scrub buffer (CUTLASS profiler pattern)\n\n",
               flusher.bytes() / (1024.0 * 1024.0));
 
-  // Quick check to detect whether the user has implemented pchase_latency_kernel yet
-  {
-    auto probe = build_sattolo_ring(16ULL * 1024ULL, 128ULL);
-    double cyc = run_single_probe(probe, 256, 2048, flusher, d_sink, d_cycles);
-    if (cyc <= 0.0) {
-      std::printf("[TODO PENDING] pchase_latency_kernel returned 0 cycles.\n");
-      std::printf("Please complete TODO(Day01-Ex2) in src/uarch_prober.cu,\n");
-      std::printf("rebuild, rerun ./build/uarch_prober, and inspect SASS via ./scripts/dump_sass.sh.\n");
-      CUDA_CHECK(cudaFree(d_sink));
-      CUDA_CHECK(cudaFree(d_cycles));
-      return 0;
-    }
-  }
-
   // --------------------------------------------------------------------------
-  // Experiment A: Working-Set Sweep (Fixed 128B slot stride + Sattolo random ring)
-  // Exposes L1 -> L2 -> GDDR6/GDDR6X DRAM latency staircase cleanly.
+  // Experiment A: Working-Set Sweep (Single-Chain Pure Latency: L1 -> L2 -> DRAM)
   // --------------------------------------------------------------------------
-  std::printf("### Experiment A: Working-Set Sweep (128B Cache-Line Random Ring)\n");
+  std::printf("### Experiment A: Working-Set Sweep (Single-Chain 128B Random Ring, MLP=1)\n");
   std::printf("| Working Set | Slots (128B) | Latency (Cycles) | Est. Latency (ns) | RTX 3090 Ref | Regime Hint |\n");
   std::printf("|------------:|-------------:|-----------------:|------------------:|-------------:|-------------|\n");
 
@@ -215,18 +227,17 @@ int main() {
   for (size_t ws : ws_sizes) {
     const size_t stride = 128ULL;
     const size_t num_slots = ws / stride;
-    // Warm up every slot at least twice up to 32 MiB; cap for very large DRAM sweeps
     const int warmup_iters = static_cast<int>(std::min<size_t>(std::max<size_t>(num_slots * 2, 2048), 524288));
     const int measure_iters = (ws >= (64ULL << 20)) ? 32768 : 65536;
 
     auto ring = build_sattolo_ring(ws, stride);
-    const double cycles = run_single_probe(ring, warmup_iters, measure_iters, flusher, d_sink, d_cycles);
+    const double cycles = run_single_chain_probe(ring, warmup_iters, measure_iters, flusher, d_sink, d_cycles);
     const double ns = cycles / (static_cast<double>(core_clock_khz) * 1e-6);
 
     const char* regime = "DRAM (+ TLB)";
     if (cycles < 65.0) {
       regime = "L1D Cache Hit";
-    } else if (cycles < 320.0) {
+    } else if (cycles < 350.0) {
       regime = "L2 Cache Hit";
     }
 
@@ -235,8 +246,7 @@ int main() {
   }
 
   // --------------------------------------------------------------------------
-  // Experiment B: Stride / TLB Sweep on Fixed 256 MiB Buffer
-  // Exposes 32B sector / 128B cache-line reuse and 4 KiB / 2 MiB TLB misses.
+  // Experiment B: Stride / TLB Sweep on Fixed 256 MiB Buffer (Single-Chain)
   // --------------------------------------------------------------------------
   const size_t tlb_ws = 256ULL << 20;
   std::printf("\n### Experiment B: Stride & TLB Sweep (Fixed %s Buffer, Sequential Stride Ring)\n",
@@ -255,7 +265,7 @@ int main() {
     const int measure_iters = 32768;
 
     auto ring = build_stride_ring(tlb_ws, stride);
-    const double cycles = run_single_probe(ring, warmup_iters, measure_iters, flusher, d_sink, d_cycles);
+    const double cycles = run_single_chain_probe(ring, warmup_iters, measure_iters, flusher, d_sink, d_cycles);
     const double ns = cycles / (static_cast<double>(core_clock_khz) * 1e-6);
 
     const char* target = "DRAM + Page/TLB Walk";
@@ -268,11 +278,37 @@ int main() {
     } else if (stride == (4ULL << 10)) {
       target = "4 KiB OS/GPU Page Boundary";
     } else if (stride == (2ULL << 20)) {
-      target = "2 MiB Large-Page TLB Stress";
+      target = "2 MiB Large-Page Ring (128 stops)";
     }
 
-    std::printf("| %6s | %22zu | %16.2f | %17.2f | %-28s |\n",
+    std::printf("| %6s | %22zu | %16.2f | %17.2f | %-33s |\n",
                 format_bytes(stride).c_str(), lines, cycles, ns, target);
+  }
+
+  // --------------------------------------------------------------------------
+  // Experiment C (Variant 1): Single-Thread MLP=1 vs MLP=2 (Dual-Chain Overlap)
+  // --------------------------------------------------------------------------
+  std::printf("\n### Experiment C (Variant 1): Single-Thread MLP=1 vs MLP=2 Overlap\n");
+  std::printf("| Working Set | 1-Chain (Cycles/Load) | 2-Chain (Cycles/Iter, 2 Loads) | 2-Chain (Cycles/Load) | Throughput Gain |\n");
+  std::printf("|------------:|----------------------:|-------------------------------:|----------------------:|----------------:|\n");
+
+  const size_t mlp_ws_sizes[] = {32ULL << 10, 1ULL << 20, 128ULL << 20};
+  for (size_t ws : mlp_ws_sizes) {
+    const size_t stride = 128ULL;
+    const size_t num_slots = ws / stride;
+    const int warmup_iters = static_cast<int>(std::min<size_t>(std::max<size_t>(num_slots * 2, 2048), 262144));
+    const int lead_steps = static_cast<int>(num_slots / 2);
+    const int measure_iters = 32768;
+
+    auto ring = build_sattolo_ring(ws, stride);
+    const double cyc_1 = run_single_chain_probe(ring, warmup_iters, measure_iters, flusher, d_sink, d_cycles);
+    const double cyc_2_iter =
+        run_dual_chain_probe(ring, warmup_iters, lead_steps, measure_iters, flusher, d_sink, d_cycles);
+    const double cyc_2_load = cyc_2_iter * 0.5;
+    const double gain = cyc_1 / cyc_2_load;
+
+    std::printf("| %11s | %21.2f | %30.2f | %21.2f | %14.2fx |\n",
+                format_bytes(ws).c_str(), cyc_1, cyc_2_iter, cyc_2_load, gain);
   }
 
   CUDA_CHECK(cudaFree(d_sink));
